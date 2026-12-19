@@ -217,12 +217,12 @@ def audit_file(filepath):
 
         # 3. Security Audits for GitHub Workflow files
         if ".github/workflows" in filepath and (filepath.endswith(".yml") or filepath.endswith(".yaml")):
-            if "pull_request:" in content and "permissions:" not in content:
+            if ("pull_request:" in content or "pull_request_target:" in content) and "permissions:" not in content:
                 results["vulnerabilities"].append({
                     "type": "Missing Workflow Permissions Block",
                     "line": 1,
                     "severity": "MEDIUM",
-                    "description": "Workflow handles pull request events but lacks custom permissions constraints."
+                    "description": "Workflow handles pull request events (pull_request / pull_request_target) but lacks custom permissions constraints."
                 })
             if "uses: actions/checkout" in content and "fetch-depth: 0" not in content and "touch" in content:
                 results["vulnerabilities"].append({

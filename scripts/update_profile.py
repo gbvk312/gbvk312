@@ -146,7 +146,7 @@ def fetch_repos(owner, fields, is_org=False):
     # Fallback 1: gh CLI
     console.print(f"[warning]Falling back to gh CLI for {owner}...[/warning]")
     try:
-        cmd = ["gh", "repo", "list", owner, "--limit", "100", "--json", fields]
+        cmd = ["gh", "repo", "list", owner, "--limit", "1000", "--json", fields]
         output = run_command(cmd)
         repos = json.loads(output)
         original_repos = [repo for repo in repos if not repo.get("isFork", False)]
@@ -191,7 +191,7 @@ def fetch_current_focus_inner():
             if issues and isinstance(issues, list):
                 issue = issues[0]
                 title = html.escape(issue.get("title", ""))
-                issue_url = issue.get("html_url", "")
+                issue_url = html.escape(issue.get("html_url", ""), quote=True)
                 console.print(f"[info]Focus found: {title}[/info]")
                 return f'<p align="center">\n  <sub>🎯 <b>Current Focus:</b> <a href="{issue_url}">{title}</a></sub>\n</p>'
     except Exception as e:
@@ -204,7 +204,7 @@ def fetch_current_focus_inner():
         issues = json.loads(output)
         if issues:
             title = html.escape(issues[0].get("title", ""))
-            issue_url = issues[0].get("url", "")
+            issue_url = html.escape(issues[0].get("url", ""), quote=True)
             console.print(f"[info]Focus found via gh CLI: {title}[/info]")
             return f'<p align="center">\n  <sub>🎯 <b>Current Focus:</b> <a href="{issue_url}">{title}</a></sub>\n</p>'
     except Exception as e:
@@ -225,7 +225,9 @@ def run_security_audit_inner():
         except Exception:
             # Subprocess fallback
             sentinel_script = os.path.join(script_dir, "security_sentinel.py")
-            subprocess.run([sys.executable, sentinel_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            result = subprocess.run([sys.executable, sentinel_script], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if result.returncode != 0:
+                raise RuntimeError(f"Security sentinel subprocess failed (exit {result.returncode}): {result.stderr.strip()}")
             if os.path.exists("data/security_report.json"):
                 with open("data/security_report.json", "r", encoding="utf-8") as f:
                     report = json.load(f)
