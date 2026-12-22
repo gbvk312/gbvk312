@@ -20,12 +20,13 @@ concurrency:
 jobs:
   refresh-profile:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
       issues: read
     env:
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
-      
+
     steps:
       - name: Checkout Repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -42,22 +43,27 @@ jobs:
           echo "Running unit tests and security audits..."
           python3 -m unittest discover tests -v
 
-      - name: Dynamic Stats Pulse
+      - name: Dynamic Stats Pulse & Security Audit
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           echo "Syncing profile metrics..."
-          uv run scripts/update_profile.py
-          date -u +"%Y-%m-%d %H:%M:%S UTC" > .last_sync
+          uv run scripts/update_profile.py --strict-security
 
-      - name: Strict Security & Post-Sync Verification
+      - name: Post-Sync Data Integrity Verification
         run: |
-          uv run scripts/security_sentinel.py --strict
           python3 -m unittest tests.test_profile_scripts.TestDataIntegrity -v
-          
+
       - name: Commit and Push Changes
         run: |
           git config --local user.name "github-actions[bot]"
           git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add README.md .last_sync data/*.json
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: profile heartbeat sync [skip ci]" && git pull --rebase origin main && git push)
+          if ! git diff --quiet -- README.md data/*.json; then
+            date -u +"%Y-%m-%d %H:%M:%S UTC" > .last_sync
+            git add README.md .last_sync data/*.json
+            git commit -m "chore: profile heartbeat sync [skip ci]"
+            git pull --rebase origin main
+            git push
+          else
+            echo "No substantive profile changes; skipping heartbeat commit."
+          fi

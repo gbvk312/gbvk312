@@ -5,86 +5,19 @@
 #     "rich",
 # ]
 # ///
-import os
-import re
 import ast
 import json
+import os
+import re
 import sys
 from datetime import datetime, timezone
 
-# Graceful fallback for Rich to ensure zero-dependency portability
-try:
-    from rich.console import Console
-    from rich.table import Table
-    from rich.panel import Panel
-    from rich.theme import Theme
+# Ensure local script directory is in sys.path for direct module imports
+script_dir = os.path.dirname(os.path.abspath(__file__))
+if script_dir not in sys.path:
+    sys.path.insert(0, script_dir)
 
-    custom_theme = Theme({
-        "info": "cyan",
-        "warning": "yellow",
-        "danger": "bold red",
-        "success": "bold green",
-    })
-    console = Console(theme=custom_theme)
-except ImportError:
-    class Theme:
-        def __init__(self, theme_dict=None):
-            self.styles = theme_dict or {}
-
-    class Panel:
-        def __init__(self, renderable, title="", border_style=""):
-            self.renderable = renderable
-            self.title = title
-
-        def __str__(self):
-            clean_text = re.sub(r'\[/?[a-zA-Z0-9_\- ]+\]', '', str(self.renderable))
-            lines = clean_text.splitlines()
-            max_w = max((len(l) for l in lines), default=40)
-            t_header = f" [ {self.title} ] " if self.title else ""
-            w = max(max_w + 2, len(t_header) + 4, 46)
-            top = f"┌{t_header}" + "─" * (w - len(t_header) - 1) + "┐"
-            bot = "└" + "─" * (w - 1) + "┘"
-            body = [f"│ {l:<{w-3}}│" for l in lines]
-            return "\n".join([top] + body + [bot])
-
-    class Table:
-        def __init__(self, title="", show_header=True, header_style=""):
-            self.title = title
-            self.columns = []
-            self.rows = []
-
-        def add_column(self, name, style="", justify="left"):
-            self.columns.append(name)
-
-        def add_row(self, *cells):
-            self.rows.append([str(c) for c in cells])
-
-        def __str__(self):
-            lines = [f"--- {self.title} ---"]
-            if self.columns:
-                lines.append(" | ".join(self.columns))
-                lines.append("-" * 60)
-            for r in self.rows:
-                clean_row = [re.sub(r'\[/?[a-zA-Z0-9_\- ]+\]', '', c) for c in r]
-                lines.append(" | ".join(clean_row))
-            return "\n".join(lines)
-
-    class Console:
-        def __init__(self, theme=None):
-            self.theme = theme
-
-        def print(self, *args, **kwargs):
-            file = kwargs.get("file", sys.stdout)
-            clean_args = []
-            for arg in args:
-                if isinstance(arg, (Panel, Table)):
-                    clean_args.append(str(arg))
-                else:
-                    clean_text = re.sub(r'\[/?[a-zA-Z0-9_\- ]+\]', '', str(arg))
-                    clean_args.append(clean_text)
-            print(*clean_args, file=file)
-
-    console = Console()
+from console_utils import Panel, Table, console
 
 # Regex patterns for common secrets/keys (DevSecOps Pattern Library)
 SECRET_PATTERNS = {
@@ -98,10 +31,10 @@ SECRET_PATTERNS = {
     "Private Key Block": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     "HuggingFace Token": r"\bhf_[a-zA-Z0-9]{34,}\b",
     "OpenAI API Key": r"\bsk-[a-zA-Z0-9]{48}\b",
-    "OpenAI Project Key": r"\bsk-proj-[a-zA-Z0-9-]{48,96}\b",
+    "OpenAI Project Key": r"\bsk-proj-[a-zA-Z0-9-]{48,160}\b",
     "Anthropic API Key": r"\bsk-ant-[a-zA-Z0-9\-_]{32,}\b",
     "Slack Token": r"\bxox[baprs]-[a-zA-Z0-9-]{10,48}\b",
-    "Discord Bot Token": r"\b[a-zA-Z0-9_\-]{24}\.[a-zA-Z0-9_\-]{6}\.[a-zA-Z0-9_\-]{27,38}\b",
+    "Discord Bot Token": r"\b[MNO][a-zA-Z0-9_\-]{23,25}\.[a-zA-Z0-9_\-]{6}\.[a-zA-Z0-9_\-]{27,38}\b",
     "Stripe Secret Key": r"\bsk_live_[0-9a-zA-Z]{24}\b",
     "Generic High-Entropy Key Assignment": r"(?i)(api[-_]?key|secret[-_]?key|private[-_]?key|token)\s*[:=]\s*['\"][a-zA-Z0-9_\-\.\/\+]{20,}['\"]"
 }
@@ -109,66 +42,224 @@ SECRET_PATTERNS = {
 # Directories and files to exclude from scanning
 EXCLUDE_DIRS = {
     ".git", "data", "scratch", "venv", ".venv", "node_modules", "dist",
-    "build", "__pycache__", ".pytest_cache", ".ruff_cache", "tests"
+    "build", "__pycache__", ".pytest_cache", ".ruff_cache"
 }
-EXCLUDE_FILES = {"security_sentinel.py"}  # Skip itself to avoid matching its own pattern definitions
+# Skip secret regex scanning on this file to avoid matching its own pattern definitions
+# (AST auditing still runs on it).
+SECRET_SKIP_FILES = {"security_sentinel.py"}
 BINARY_EXTENSIONS = {
     ".png", ".jpg", ".jpeg", ".gif", ".ico", ".svg", ".webp",
     ".pdf", ".zip", ".tar", ".gz", ".woff", ".woff2", ".ttf", ".eot",
     ".mp4", ".mp3", ".pyc"
 }
+MAX_FILE_SIZE_BYTES = 2 * 1024 * 1024  # 2 MiB safety guard
+
+_SUBPROCESS_FUNCS = {"run", "Popen", "call", "check_call", "check_output"}
+_SAFE_YAML_LOADERS = {"SafeLoader", "CSafeLoader", "BaseLoader"}
+
+
+def _resolve_dotted_name(node):
+    """Returns a dotted attribute name for simple Name/Attribute chains."""
+    parts = []
+    current = node
+    while isinstance(current, ast.Attribute):
+        parts.append(current.attr)
+        current = current.value
+    if isinstance(current, ast.Name):
+        parts.append(current.id)
+        return ".".join(reversed(parts))
+    return None
+
 
 class PythonSecurityAuditor(ast.NodeVisitor):
     """AST visitor to audit Python code for security anti-patterns."""
-    def __init__(self, filename):
+    def __init__(self, filename, source_lines=None):
         self.filename = filename
+        self.source_lines = source_lines or []
         self.vulnerabilities = []
+        # Map local alias -> canonical module/symbol name
+        self._aliases = {}
+
+    def _is_suppressed(self, lineno):
+        if 1 <= lineno <= len(self.source_lines):
+            return "nosec" in self.source_lines[lineno - 1].lower()
+        return False
+
+    def _record(self, vuln_type, lineno, severity, description):
+        if self._is_suppressed(lineno):
+            return
+        self.vulnerabilities.append({
+            "type": vuln_type,
+            "line": lineno,
+            "severity": severity,
+            "description": description,
+        })
+
+    def visit_Import(self, node):
+        for alias in node.names:
+            local = alias.asname or alias.name.split(".")[0]
+            target = alias.name if alias.asname else alias.name.split(".")[0]
+            self._aliases[local] = target
+        self.generic_visit(node)
+
+    def visit_ImportFrom(self, node):
+        if not node.module:
+            self.generic_visit(node)
+            return
+        for alias in node.names:
+            local = alias.asname or alias.name
+            self._aliases[local] = f"{node.module}.{alias.name}"
+        self.generic_visit(node)
+
+    def _canonical_call_name(self, func_node):
+        dotted = _resolve_dotted_name(func_node)
+        if not dotted:
+            return None
+        head, *rest = dotted.split(".")
+        resolved_head = self._aliases.get(head, head)
+        return ".".join([resolved_head, *rest]) if rest else resolved_head
+
+    def _has_unsafe_yaml_loader(self, call_node):
+        loader_node = None
+        if len(call_node.args) >= 2:
+            loader_node = call_node.args[1]
+        for kw in call_node.keywords:
+            if kw.arg == "Loader":
+                loader_node = kw.value
+                break
+        if loader_node is None:
+            return True
+        canonical = self._canonical_call_name(loader_node)
+        if not canonical:
+            return True
+        loader_name = canonical.split(".")[-1]
+        return loader_name not in _SAFE_YAML_LOADERS
 
     def visit_Call(self, node):
+        canonical = self._canonical_call_name(node.func)
+
         # 1. Check for eval() and exec() usage
-        if isinstance(node.func, ast.Name):
-            if node.func.id in ("eval", "exec"):
-                self.vulnerabilities.append({
-                    "type": f"Dangerous Built-in Call ({node.func.id})",
-                    "line": node.lineno,
-                    "severity": "HIGH",
-                    "description": f"Use of '{node.func.id}()' found, which can execute arbitrary code."
-                })
+        if canonical in ("eval", "exec"):
+            self._record(
+                f"Dangerous Built-in Call ({canonical})",
+                node.lineno,
+                "HIGH",
+                f"Use of '{canonical}()' found, which can execute arbitrary code.",
+            )
 
         # 2. Check for unsafe subprocess calls with shell=True
-        elif isinstance(node.func, ast.Attribute):
-            if node.func.attr in ("run", "Popen", "call", "check_call", "check_output"):
-                if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess":
-                    for keyword in node.keywords:
-                        if keyword.arg == "shell" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True:
-                            self.vulnerabilities.append({
-                                "type": "Unsafe Subprocess Execution",
-                                "line": node.lineno,
-                                "severity": "MEDIUM",
-                                "description": f"subprocess.{node.func.attr} called with shell=True, vulnerable to shell injection."
-                            })
+        elif canonical and canonical.startswith("subprocess.") and canonical.split(".", 1)[1] in _SUBPROCESS_FUNCS:
+            for keyword in node.keywords:
+                if keyword.arg == "shell" and isinstance(keyword.value, ast.Constant) and keyword.value.value is True:
+                    self._record(
+                        "Unsafe Subprocess Execution",
+                        node.lineno,
+                        "MEDIUM",
+                        f"{canonical} called with shell=True, vulnerable to shell injection.",
+                    )
 
-            # 3. Check for insecure deserialization (pickle)
-            elif node.func.attr in ("load", "loads"):
-                if isinstance(node.func.value, ast.Name) and node.func.value.id == "pickle":
-                    self.vulnerabilities.append({
-                        "type": "Insecure Deserialization (pickle)",
-                        "line": node.lineno,
-                        "severity": "HIGH",
-                        "description": f"pickle.{node.func.attr}() found; deserializing untrusted data can lead to arbitrary code execution."
-                    })
+        # 3. Check for os.system() / os.popen()
+        elif canonical in ("os.system", "os.popen"):
+            self._record(
+                f"Unsafe Shell Execution ({canonical})",
+                node.lineno,
+                "HIGH",
+                f"{canonical}() invokes a shell directly and is vulnerable to command injection.",
+            )
 
-            # 4. Check for deprecated / race-condition tempfile usage
-            elif node.func.attr == "mktemp":
-                if isinstance(node.func.value, ast.Name) and node.func.value.id == "tempfile":
-                    self.vulnerabilities.append({
-                        "type": "Insecure Tempfile Usage",
-                        "line": node.lineno,
-                        "severity": "MEDIUM",
-                        "description": "tempfile.mktemp() is deprecated and susceptible to race conditions. Use tempfile.NamedTemporaryFile() instead."
-                    })
+        # 4. Check for insecure deserialization (pickle)
+        elif canonical in ("pickle.load", "pickle.loads"):
+            self._record(
+                "Insecure Deserialization (pickle)",
+                node.lineno,
+                "HIGH",
+                f"{canonical}() found; deserializing untrusted data can lead to arbitrary code execution.",
+            )
+
+        # 5. Check for deprecated / race-condition tempfile usage
+        elif canonical == "tempfile.mktemp":
+            self._record(
+                "Insecure Tempfile Usage",
+                node.lineno,
+                "MEDIUM",
+                "tempfile.mktemp() is deprecated and susceptible to race conditions. Use tempfile.NamedTemporaryFile() instead.",
+            )
+
+        # 6. Check for unsafe yaml.load()
+        elif canonical == "yaml.load" and self._has_unsafe_yaml_loader(node):
+            self._record(
+                "Unsafe YAML Deserialization",
+                node.lineno,
+                "HIGH",
+                "yaml.load() without SafeLoader can execute arbitrary Python objects. Use yaml.safe_load() instead.",
+            )
 
         self.generic_visit(node)
+
+
+def _strip_yaml_comment(line):
+    """Strips trailing YAML comments outside single or double quotes."""
+    in_quote = None
+    for idx, ch in enumerate(line):
+        if ch in ("'", '"') and (idx == 0 or line[idx - 1] != "\\"):
+            if in_quote == ch:
+                in_quote = None
+            elif in_quote is None:
+                in_quote = ch
+        elif ch == "#" and in_quote is None:
+            return line[:idx]
+    return line
+
+
+def _audit_workflow(content):
+    """Performs comment-aware static checks on GitHub Actions workflow YAML."""
+    vulnerabilities = []
+    active_lines = []
+    for lineno, raw_line in enumerate(content.splitlines(), start=1):
+        stripped = _strip_yaml_comment(raw_line).strip()
+        if stripped:
+            active_lines.append((lineno, raw_line, stripped))
+
+    has_pr_trigger = any(
+        re.match(r"^(pull_request|pull_request_target)\s*:", stripped)
+        or re.search(r"\bon\s*:\s*.*?\b(pull_request|pull_request_target)\b", stripped)
+        for _, _, stripped in active_lines
+    )
+    has_permissions_block = any(
+        re.match(r"^permissions\s*:", stripped)
+        for _, _, stripped in active_lines
+    )
+    if has_pr_trigger and not has_permissions_block:
+        vulnerabilities.append({
+            "type": "Missing Workflow Permissions Block",
+            "line": 1,
+            "severity": "MEDIUM",
+            "description": "Workflow handles pull request events (pull_request / pull_request_target) but lacks custom permissions constraints."
+        })
+
+    uses_checkout = any(
+        re.search(r"\buses\s*:\s*['\"]?actions/checkout@", stripped)
+        for _, _, stripped in active_lines
+    )
+    has_full_depth = any(
+        re.match(r"^fetch-depth\s*:\s*0\b", stripped)
+        for _, _, stripped in active_lines
+    )
+    uses_touch_cmd = any(
+        re.search(r"(^|[;&|`$]\s*|\s)touch\s+\S", stripped)
+        and not stripped.startswith(("name:", "echo "))
+        for _, _, stripped in active_lines
+    )
+    if uses_checkout and not has_full_depth and uses_touch_cmd:
+        vulnerabilities.append({
+            "type": "Shallow Clone Touch Warning",
+            "line": 1,
+            "severity": "LOW",
+            "description": "Workflow uses checkout action without fetch-depth: 0 but performs file touches, which might fail or be inaccurate on shallow clones."
+        })
+
+    return vulnerabilities
+
 
 def audit_file(filepath):
     """Performs both regex-based secret scanning and language-specific AST audits."""
@@ -178,33 +269,36 @@ def audit_file(filepath):
         "vulnerabilities": []
     }
 
-    # Skip binary files
+    # Skip binary files and oversized files
     _, ext = os.path.splitext(filepath)
     if ext.lower() in BINARY_EXTENSIONS:
         return results
 
     try:
+        if os.path.getsize(filepath) > MAX_FILE_SIZE_BYTES:
+            return results
+
         with open(filepath, "r", encoding="utf-8", errors="ignore") as f:
             content = f.read()
 
-        # 1. Secret Scanning via Regex
-        for name, pattern in SECRET_PATTERNS.items():
-            matches = re.finditer(pattern, content)
-            for m in matches:
-                line_no = content.count("\n", 0, m.start()) + 1
-                matched_val = m.group(0)
-                redacted = matched_val[:4] + "..." + matched_val[-4:] if len(matched_val) > 8 else "..."
-                results["secrets"].append({
-                    "type": name,
-                    "line": line_no,
-                    "value": redacted
-                })
+        basename = os.path.basename(filepath)
+
+        # 1. Secret Scanning via Regex (skip pattern definition file itself)
+        if basename not in SECRET_SKIP_FILES:
+            for name, pattern in SECRET_PATTERNS.items():
+                for m in re.finditer(pattern, content):
+                    line_no = content.count("\n", 0, m.start()) + 1
+                    results["secrets"].append({
+                        "type": name,
+                        "line": line_no,
+                        "value": "[REDACTED]"
+                    })
 
         # 2. AST Audits for Python files
         if filepath.endswith(".py"):
             try:
                 tree = ast.parse(content, filename=filepath)
-                visitor = PythonSecurityAuditor(filepath)
+                visitor = PythonSecurityAuditor(filepath, source_lines=content.splitlines())
                 visitor.visit(tree)
                 results["vulnerabilities"].extend(visitor.vulnerabilities)
             except SyntaxError as e:
@@ -216,26 +310,15 @@ def audit_file(filepath):
                 })
 
         # 3. Security Audits for GitHub Workflow files
-        if ".github/workflows" in filepath and (filepath.endswith(".yml") or filepath.endswith(".yaml")):
-            if ("pull_request:" in content or "pull_request_target:" in content) and "permissions:" not in content:
-                results["vulnerabilities"].append({
-                    "type": "Missing Workflow Permissions Block",
-                    "line": 1,
-                    "severity": "MEDIUM",
-                    "description": "Workflow handles pull request events (pull_request / pull_request_target) but lacks custom permissions constraints."
-                })
-            if "uses: actions/checkout" in content and "fetch-depth: 0" not in content and "touch" in content:
-                results["vulnerabilities"].append({
-                    "type": "Shallow Clone Touch Warning",
-                    "line": 1,
-                    "severity": "LOW",
-                    "description": "Workflow uses checkout action without fetch-depth: 0 but performs file touches, which might fail or be inaccurate on shallow clones."
-                })
+        normalized_fp = filepath.replace(os.sep, "/")
+        if ".github/workflows/" in normalized_fp and normalized_fp.endswith((".yml", ".yaml")):
+            results["vulnerabilities"].extend(_audit_workflow(content))
 
     except Exception as e:
         console.print(f"[danger]Error auditing file {filepath}: {e}[/danger]", file=sys.stderr)
 
     return results
+
 
 def get_tracked_files(root_dir="."):
     """Recursively lists all files to scan, respecting excludes and skipping binary files."""
@@ -247,13 +330,33 @@ def get_tracked_files(root_dir="."):
             if d not in EXCLUDE_DIRS and (not d.startswith(".") or d == ".github")
         ]
         for f in files:
-            if f in EXCLUDE_FILES or f.startswith("."):
+            if f.startswith("."):
                 continue
             _, ext = os.path.splitext(f)
             if ext.lower() in BINARY_EXTENSIONS:
                 continue
             files_to_scan.append(os.path.join(root, f))
     return sorted(files_to_scan)
+
+
+def _save_report_if_changed(report_path, scan_report):
+    """Writes security report JSON only when substantive fields changed."""
+    os.makedirs(os.path.dirname(report_path), exist_ok=True)
+    if os.path.exists(report_path):
+        try:
+            with open(report_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            comparable_keys = ("status", "files_scanned", "secrets_found", "vulnerabilities_found", "details")
+            if all(existing.get(k) == scan_report.get(k) for k in comparable_keys):
+                return False
+        except Exception as exc:
+            console.print(f"[warning]Could not compare existing security report: {exc}[/warning]", file=sys.stderr)
+
+    with open(report_path, "w", encoding="utf-8") as f:
+        json.dump(scan_report, f, indent=2)
+        f.write("\n")
+    return True
+
 
 def run_audit(root_dir=".", save_report=True, display_results=True):
     """
@@ -262,7 +365,7 @@ def run_audit(root_dir=".", save_report=True, display_results=True):
     """
     if display_results:
         console.print(Panel(
-            "[bold cyan]🛡️ Security Sentinel[/bold cyan]\n[dim]Starting repository security & credential audit...[/dim]",
+            "[bold cyan]Security Sentinel[/bold cyan]\n[dim]Starting repository security & credential audit...[/dim]",
             border_style="cyan"
         ))
 
@@ -302,7 +405,7 @@ def run_audit(root_dir=".", save_report=True, display_results=True):
 
     if display_results:
         if scan_report["details"]:
-            table = Table(title="🔍 Detected Security Issues / Warnings", show_header=True, header_style="bold magenta")
+            table = Table(title="Detected Security Issues / Warnings", show_header=True, header_style="bold magenta")
             table.add_column("File Path", style="cyan")
             table.add_column("Type", style="yellow")
             table.add_column("Line", justify="right", style="green")
@@ -336,18 +439,17 @@ def run_audit(root_dir=".", save_report=True, display_results=True):
                     )
             console.print(table)
         else:
-            console.print("\n[success]✨ No security threats or vulnerabilities detected in this repository.[/success]\n")
+            console.print("\n[success]No security threats or vulnerabilities detected in this repository.[/success]\n")
 
-    # Save output report JSON if requested
+    # Save output report JSON if requested (skip rewriting if substantive fields unchanged)
     if save_report:
-        report_dir = os.path.join(root_dir, "data")
-        os.makedirs(report_dir, exist_ok=True)
-        report_path = os.path.join(report_dir, "security_report.json")
-        with open(report_path, "w", encoding="utf-8") as f:
-            json.dump(scan_report, f, indent=2)
-            f.write("\n")
+        report_path = os.path.join(root_dir, "data", "security_report.json")
+        updated = _save_report_if_changed(report_path, scan_report)
         if display_results:
-            console.print(f"[info]Saved security report to {report_path}[/info]")
+            if updated:
+                console.print(f"[info]Saved security report to {report_path}[/info]")
+            else:
+                console.print(f"[info]Security report unchanged: {report_path}[/info]")
 
     if display_results:
         status_color = "success" if scan_report["status"] == "PASSING" else "danger"
@@ -368,14 +470,16 @@ def run_audit(root_dir=".", save_report=True, display_results=True):
 
     return scan_report
 
+
 def main():
     strict = "--strict" in sys.argv or "--fail-on-threats" in sys.argv
     quiet = "--quiet" in sys.argv
     output_json = "--json" in sys.argv
+    no_save = "--no-save" in sys.argv
 
     scan_report = run_audit(
         root_dir=".",
-        save_report=True,
+        save_report=not no_save,
         display_results=not (quiet or output_json)
     )
 
@@ -384,9 +488,10 @@ def main():
 
     if scan_report["status"] == "FAILING":
         if not quiet:
-            console.print("\n[danger]❌ Threat Detected! Please fix the reported items.[/danger]\n", file=sys.stderr)
+            console.print("\n[danger]Threat Detected! Please fix the reported items.[/danger]\n", file=sys.stderr)
         if strict:
             sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
